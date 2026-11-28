@@ -37,11 +37,13 @@ use std::{
 mod resolve_project_file;
 use resolve_project_file::resolve_project_file;
 
-const PRETTIER: &str = if cfg!(windows) {
+const PRETTIER_PROGRAM: &str = if cfg!(windows) {
     "prettier.cmd"
 } else {
     "prettier"
 };
+
+const NPX_PROGRAM: &str = if cfg!(windows) { "npx.cmd" } else { "npx" };
 
 #[rustfmt::skip]
 const HELP: &str = "\
@@ -124,7 +126,8 @@ fn main() -> Result<()> {
         opts.max_width = rustfmt_max_width()?;
     }
 
-    check_if_prettier_is_installed().with_context(|| "failed to run `prettier`")?;
+    // smoelius: Check that `prettier` or `npx` is installed.
+    let _: Command = prettier_command()?;
 
     // Overlapping patterns can match the same file. Schedule each file only once to avoid
     // sharing violations on Windows.
@@ -215,12 +218,14 @@ fn process_args() -> Result<Option<Options>> {
 
 fn version() {
     const RUSTDOC_PRETTIER_VERSION: &str = env!("CARGO_PKG_VERSION");
-    let node_version = program_version("node").unwrap_or_else(|_| String::from("??"));
-    let prettier_version = program_version(PRETTIER).unwrap_or_else(|_| String::from("??"));
-    println!(
-        "rustdoc-prettier {RUSTDOC_PRETTIER_VERSION} (node {node_version}, prettier \
-         {prettier_version})"
-    );
+    let using = if let Some(prettier_version) = &*PRETTIER_VERSION {
+        format!("using prettier {prettier_version}")
+    } else if let Some(npx_version) = &*NPX_VERSION {
+        format!("using npx {npx_version}")
+    } else {
+        String::from("neither prettier nor npx is installed")
+    };
+    println!("rustdoc-prettier {RUSTDOC_PRETTIER_VERSION} ({using})");
 }
 
 fn rustfmt_max_width() -> Result<Option<usize>> {
@@ -252,23 +257,6 @@ fn rustfmt_max_width() -> Result<Option<usize>> {
         return Ok(Some(comment_width));
     }
     Ok(None)
-}
-
-fn check_if_prettier_is_installed() -> Result<()> {
-    program_version(PRETTIER).map(|_| ())
-}
-
-fn program_version(program: &str) -> Result<String> {
-    let output = Command::new(program).arg("--version").output_wc()?;
-    if !output.status.success() {
-        bail!(
-            "`{program} --version` exited {}",
-            exit_status_adverbial(output.status)
-        );
-    }
-    str::from_utf8(output.stdout.trim_ascii_end())
-        .map(ToOwned::to_owned)
-        .map_err(Into::into)
 }
 
 fn format_file(opts: Options, path: impl AsRef<Path>) -> Result<()> {
@@ -535,7 +523,7 @@ fn prettier_spawner(
 ) -> Result<()> {
     for &characteristics in characteristics {
         let mut used_parallelism = lock_used_parallelism_for_incrementing();
-        let mut command = Command::new(PRETTIER);
+        let mut command = prettier_command()?;
         command.arg("--parser=markdown");
         if let Some(max_width) = opts.max_width {
             command.arg("--prose-wrap=always");
@@ -594,13 +582,6 @@ fn format_chunk(receiver: &Receiver<Prettier>, chunk: &Chunk) -> Result<String> 
     Ok(postprocess_docs(chunk.characteristics, &docs))
 }
 
-fn exit_status_adverbial(status: ExitStatus) -> String {
-    status
-        .code_wc()
-        .map(|code| format!("with code {code}"))
-        .unwrap_or(String::from("abnormally"))
-}
-
 static USED_PARALLELISM: Mutex<usize> = Mutex::new(0);
 static USED_PARALLELISM_CONDVAR: Condvar = Condvar::new();
 
@@ -625,6 +606,43 @@ fn decrement_used_parallelism() {
     let mut used_parallelism = USED_PARALLELISM.lock().unwrap();
     *used_parallelism -= 1;
     USED_PARALLELISM_CONDVAR.notify_one();
+}
+
+fn prettier_command() -> Result<Command> {
+    if PRETTIER_VERSION.is_some() {
+        Ok(Command::new(PRETTIER_PROGRAM))
+    } else if NPX_VERSION.is_some() {
+        let mut command = Command::new(NPX_PROGRAM);
+        command.arg("prettier");
+        Ok(command)
+    } else {
+        bail!("neither prettier nor npx is installed")
+    }
+}
+
+static PRETTIER_VERSION: LazyLock<Option<String>> =
+    LazyLock::new(|| program_version(PRETTIER_PROGRAM).ok());
+
+static NPX_VERSION: LazyLock<Option<String>> = LazyLock::new(|| program_version(NPX_PROGRAM).ok());
+
+fn program_version(program: &str) -> Result<String> {
+    let output = Command::new(program).arg("--version").output_wc()?;
+    if !output.status.success() {
+        bail!(
+            "`{program} --version` exited {}",
+            exit_status_adverbial(output.status)
+        );
+    }
+    str::from_utf8(output.stdout.trim_ascii_end())
+        .map(ToOwned::to_owned)
+        .map_err(Into::into)
+}
+
+fn exit_status_adverbial(status: ExitStatus) -> String {
+    status
+        .code_wc()
+        .map(|code| format!("with code {code}"))
+        .unwrap_or(String::from("abnormally"))
 }
 
 fn postprocess_docs(characteristics: Characteristics, docs: &str) -> String {
@@ -667,11 +685,6 @@ mod tests {
         // smoelius: Skip the first two lines, which give the usage.
         let help = HELP.split_inclusive('\n').skip(2).collect::<String>();
         assert!(readme.contains(&help));
-    }
-
-    #[test]
-    fn prettier_is_installed() {
-        check_if_prettier_is_installed().unwrap();
     }
 
     // smoelius: `used_parallelism_is_decremented_when_format_chunk_fails` and

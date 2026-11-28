@@ -75,16 +75,12 @@ fn udeps() {
 }
 
 #[test]
-fn version_includes_node_and_prettier_versions() {
-    const RE: &str = concat!(
-        "^rustdoc-prettier ",
-        env!("CARGO_PKG_VERSION"),
-        r" \(node v[.0-9]+, prettier [.0-9]+\)\n",
-    );
+fn version_string_starts_with_package_name_and_version() {
+    const PREFIX: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), " ");
     let mut command = cargo_bin_cmd!("rustdoc-prettier");
     command.arg("--version");
     command
         .assert()
         .success()
-        .stdout(predicates::str::is_match(RE).unwrap());
+        .stdout(predicates::str::starts_with(PREFIX));
 }
