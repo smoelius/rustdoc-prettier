@@ -36,6 +36,7 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         environment: [ubuntu-latest, macos-latest, windows-latest]
+        prettier: [true, false]
 
     runs-on: ${{ matrix.environment }}
 
@@ -61,13 +62,16 @@ jobs:
 
       - uses: actions/setup-node@v7
 
+      - name: Install prettier
+        if: ${{ matrix.prettier }}
+        run: npm install -g prettier
+
       - uses: taiki-e/install-action@v2.90.10
         with:
           tool: cargo-dylint, dylint-link, cargo-udeps
 
       - name: Install tools
         run: |
-          npm install -g prettier
           rustup update
           rustup install nightly
           rustup component add clippy --toolchain nightly
@@ -75,6 +79,11 @@ jobs:
 
       - name: Build
         run: cargo build --all-targets
+
+      - name: Check version string
+        run: scripts/check_version_string.sh
+        env:
+          PRETTIER_IS_INSTALLED: ${{ matrix.prettier }}
 
       - name: Test
         run: |
