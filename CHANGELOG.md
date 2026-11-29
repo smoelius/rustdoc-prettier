@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.1.0
+
+- FEATURE: Use `npx` if `prettier` is not installed ([8f0f503](https://github.com/smoelius/rustdoc-prettier/commit/8f0f50327fc79bd1b481b653fed7400d08b524b7))
+
 ## 3.0.1
 
 - Add semantic versioning policy to README.md ([0fd3f12](https://github.com/smoelius/rustdoc-prettier/commit/0fd3f12aaa65d740552f72d5a1b6409342bb76b1))
