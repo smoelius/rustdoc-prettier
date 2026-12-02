@@ -410,6 +410,7 @@ dependencies = [
  "similar-asserts",
  "supply_chain",
  "tempfile",
+ "test_hook",
  "toml",
 ]
 
@@ -537,6 +538,26 @@ name = "termtree"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f50febec83f5ee1df3015341d8bd429f2d1cc62bcba7ea2076759d315084683"
+
+[[package]]
+name = "test_hook"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09922f4a2cbd1f9ca7e26fe79ad97a804a96b58b9973f029c08871a79c3bd94e"
+dependencies = [
+ "test_hook_macro",
+]
+
+[[package]]
+name = "test_hook_macro"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa18f2ab5e769fd9af6ac3ba7f0620c3b0fa37d5c702909e4f30caf4f6ea45d3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
 
 [[package]]
 name = "thiserror"

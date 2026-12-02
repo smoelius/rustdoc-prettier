@@ -66,6 +66,10 @@ jobs:
         if: ${{ matrix.prettier }}
         run: npm install -g prettier
 
+      - name: Install coreutils on macOS
+        if: ${{ matrix.environment == 'macos-latest' }}
+        run: brew install coreutils
+
       - uses: taiki-e/install-action@v2.90.10
         with:
           tool: cargo-dylint, dylint-link, cargo-udeps

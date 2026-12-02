@@ -9,11 +9,28 @@ use elaborate::std::{
 use methodify::methodify;
 use similar_asserts::SimpleDiff;
 use std::{
+    env::args,
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Command,
 };
 use tempfile::{TempDir, tempdir};
+
+const TIMEOUT: &str = if cfg!(target_os = "macos") {
+    "gtimeout"
+} else {
+    "timeout"
+};
+
+pub fn over_60_seconds_implies_include_ignored(command: &mut Command) {
+    if cfg!(windows) || args().skip(1).any(|arg| arg == "--include-ignored") {
+        return;
+    }
+    let mut command_new = Command::new(TIMEOUT);
+    command_new.args([OsStr::new("60s"), command.get_program()]);
+    command_new.args(command.get_args());
+    *command = command_new;
+}
 
 pub fn copy_into_tempdir(from: impl AsRef<Path>) -> Result<(TempDir, PathBuf)> {
     let from = from.as_ref();
