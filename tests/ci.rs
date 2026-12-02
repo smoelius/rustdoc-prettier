@@ -9,6 +9,15 @@ use std::{
     process::{Command, Stdio},
     str::FromStr,
 };
+use test_hook::{test, test_hook};
+
+mod util;
+use util::over_60_seconds_implies_include_ignored;
+
+#[test_hook]
+fn test_hook(command: &mut Command) {
+    over_60_seconds_implies_include_ignored(command);
+}
 
 #[test]
 fn clippy() {
@@ -25,6 +34,7 @@ fn clippy() {
 }
 
 #[test]
+#[ignore = "slow"]
 fn dylint() {
     let mut command = Command::new("cargo");
     command.args(["dylint", "--all", "--", "--all-targets"]);
