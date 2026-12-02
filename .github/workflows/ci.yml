@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - main
@@ -16,24 +17,24 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
-  check-up-to-dateness:
+  check-readiness:
     outputs:
-      is-up-to-date: ${{ steps.main.outputs.is-up-to-date }}
-
+      is-ready: ${{ steps.main.outputs.is-ready }}
     runs-on: ubuntu-latest
-
     steps:
       - id: main
-        uses: trailofbits/check-up-to-dateness@v2
+        if: ${{ github.event.label.name == 'ready' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        run: echo 'is-ready=true' >> "$GITHUB_OUTPUT"
 
   test:
-    needs: [check-up-to-dateness]
-
-    if: needs.check-up-to-dateness.outputs.is-up-to-date != 'true'
+    needs: [check-readiness]
 
     strategy:
-      fail-fast: ${{ github.event_name == 'merge_group' }}
+      fail-fast: ${{ needs.check-readiness.outputs.is-ready == 'true' }}
       matrix:
         environment: [ubuntu-latest, macos-latest, windows-latest]
         prettier: [true, false]
@@ -92,19 +93,31 @@ jobs:
       - name: Test
         run: |
           unset CARGO_TERM_COLOR
-          cargo test -- --nocapture
+          FLAGS=
+          if [[ '${{ needs.check-readiness.outputs.is-ready }}' == 'true' ]]; then
+            FLAGS='--include-ignored'
+          fi
+          cargo test -- --nocapture $FLAGS
 
-  all-checks:
-    needs: [test]
-
-    # smoelius: From "Defining prerequisite jobs"
-    # (https://docs.github.com/en/actions/using-jobs/using-jobs-in-a-workflow#defining-prerequisite-jobs):
-    # > If you would like a job to run even if a job it is dependent on did not succeed, use the
-    # > `always()` conditional expression in `jobs.<job_id>.if`.
-    if: ${{ always() }}
-
+  slow-test-check:
+    needs: [check-readiness, test]
+    if: ${{ needs.check-readiness.outputs.is-ready != 'true' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check for slow tests
+        run: scripts/check_for_slow_tests.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
+  maybe-all-checks:
+    name: ${{ needs.check-readiness.outputs.is-ready == 'true' && 'all-checks' || 'add "ready" label when mergeable' }}
+    needs: [check-readiness, test, slow-test-check]
+    if: always()
+    runs-on: ubuntu-latest
     steps:
       - name: Check results
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
