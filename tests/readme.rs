@@ -3,26 +3,23 @@ use elaborate::std::fs::read_to_string_wc;
 use predicates::str::contains;
 use regex::Regex;
 use std::process::Command;
-use tempfile::tempdir;
+
+const NPX_PROGRAM: &str = if cfg!(windows) { "npx.cmd" } else { "npx" };
 
 #[cfg_attr(dylint_lib = "supplementary", allow(abs_home_path))]
 const README_MD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
 
-#[cfg_attr(windows, ignore = "testing on Unix-like platforms is sufficient")]
 #[test]
 fn markdown_link_check() {
-    let tempdir = tempdir().unwrap();
-
     // smoelius: https://github.com/rust-lang/crates.io/issues/788
     let config = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/markdown_link_check.json"
     );
 
-    Command::new("npx")
+    Command::new(NPX_PROGRAM)
         .args(["markdown-link-check", "--config", config, README_MD])
         // necessist: skip
-        .current_dir(&tempdir)
         .assert()
         .success()
         .stdout(contains("links checked."));
