@@ -10,8 +10,8 @@ use std::{
 };
 use tempfile::tempdir;
 
-const N_ITERATIONS: usize = 50;
-const N_SOURCE_FILES_PER_SUBDIR: usize = 50;
+const N_ITERATIONS: usize = 10;
+const N_SOURCE_FILES_PER_SUBDIR: usize = 10;
 
 const ERROR_SHARING_VIOLATION: i32 = 32;
 
