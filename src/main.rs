@@ -30,7 +30,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
-    thread,
+    thread::{JoinHandle, sleep, spawn},
     time::{Duration, Instant},
 };
 
@@ -135,7 +135,7 @@ fn main() -> Result<()> {
     let mut backups = Vec::new();
     let mut handles = Vec::new();
     // smoelius: Split off `opts.patterns` so that its contents are not cloned before each call to
-    // `thread::spawn`.
+    // `spawn`.
     for pattern in opts.patterns.split_off(0) {
         let mut found = false;
         let match_options = MatchOptions {
@@ -167,7 +167,7 @@ fn main() -> Result<()> {
             scheduled_paths.insert(path.clone());
             backups.push(backup);
             let opts = opts.clone();
-            handles.push(thread::spawn(|| format_file(opts, path)));
+            handles.push(spawn(|| format_file(opts, path)));
             found = true;
         }
         ensure!(found, "found no files matching pattern: {pattern}");
@@ -276,7 +276,7 @@ fn format_file(opts: Options, path: impl AsRef<Path>) -> Result<()> {
         .collect::<Vec<_>>();
 
     let (sender, receiver) = sync_channel::<Prettier>(*N_THREADS);
-    let handle = thread::spawn(move || prettier_spawner(&opts, &characteristics, &sender));
+    let handle = spawn(move || prettier_spawner(&opts, &characteristics, &sender));
 
     let mut rewriter = Rewriter::new(&contents);
 
@@ -379,7 +379,7 @@ fn try_exists_with_retries(path: &Path) -> io::Result<(bool, usize)> {
         if duration_remaining.is_zero() {
             return result.map(|exists| (exists, n_retries));
         }
-        thread::sleep(duration_curr.min(duration_remaining));
+        sleep(duration_curr.min(duration_remaining));
         duration_curr = duration_curr.saturating_mul(2);
         n_retries += 1;
     }
@@ -664,7 +664,7 @@ fn postprocess_docs(characteristics: Characteristics, docs: &str) -> String {
         .collect()
 }
 
-fn join_anyhow<T>(handle: thread::JoinHandle<Result<T>>) -> Result<T> {
+fn join_anyhow<T>(handle: JoinHandle<Result<T>>) -> Result<T> {
     handle
         .join()
         .map_err(|error| anyhow!("{error:?}"))
@@ -754,9 +754,9 @@ mod tests {
             .unwrap();
 
         let (sender, receiver) = sync_channel(0);
-        let handle = thread::spawn(move || {
+        let handle = spawn(move || {
             sender.send(()).unwrap();
-            thread::sleep(DELETE_PENDING_DURATION);
+            sleep(DELETE_PENDING_DURATION);
             drop(file);
         });
         receiver.recv().unwrap();
