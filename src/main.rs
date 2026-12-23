@@ -30,7 +30,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
-    thread::{JoinHandle, sleep, spawn},
+    thread::{Scope, ScopedJoinHandle, scope, sleep},
     time::{Duration, Instant},
 };
 
@@ -129,53 +129,9 @@ fn main() -> Result<()> {
     // smoelius: Check that `prettier` or `npx` is installed.
     let _: Command = prettier_command()?;
 
-    // Overlapping patterns can match the same file. Schedule each file only once to avoid
-    // sharing violations on Windows.
-    let mut scheduled_paths = HashSet::new();
+    // Join file workers, spawners and discarded children before committing or restoring backups.
     let mut backups = Vec::new();
-    let mut handles = Vec::new();
-    // smoelius: Split off `opts.patterns` so that its contents are not cloned before each call to
-    // `spawn`.
-    for pattern in opts.patterns.split_off(0) {
-        let mut found = false;
-        let match_options = MatchOptions {
-            require_literal_leading_dot: true,
-            ..MatchOptions::new()
-        };
-        for result in glob_with(&pattern, match_options)? {
-            let Some(path) = result
-                .or_else(|error| {
-                    let path_buf = error.path().to_path_buf();
-                    Err(GlobError::into(error))
-                        .treat_deleted_path_error_as_not_found_on_windows(&path_buf)
-                })
-                .ignore_not_found(|| format!("failed while reading `{pattern}`"))?
-            else {
-                continue;
-            };
-            if scheduled_paths.contains(&path) {
-                found = true;
-                continue;
-            }
-            let Some(backup) = Backup::new(&path)
-                .treat_einval_as_not_found_on_macos(&path)
-                .treat_deleted_path_error_as_not_found_on_windows(&path)
-                .ignore_not_found(|| format!("failed while backing up `{}`", path.display()))?
-            else {
-                continue;
-            };
-            scheduled_paths.insert(path.clone());
-            backups.push(backup);
-            let opts = opts.clone();
-            handles.push(spawn(|| format_file(opts, path)));
-            found = true;
-        }
-        ensure!(found, "found no files matching pattern: {pattern}");
-    }
-
-    for handle in handles {
-        join_anyhow(handle)?;
-    }
+    scope(|scope| format_files(scope, opts, &mut backups))?;
     for mut backup in backups {
         let _: Option<()> = backup
             .disable()
@@ -259,7 +215,65 @@ fn rustfmt_max_width() -> Result<Option<usize>> {
     Ok(None)
 }
 
-fn format_file(opts: Options, path: impl AsRef<Path>) -> Result<()> {
+fn format_files<'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    mut opts: Options,
+    backups: &mut Vec<Backup>,
+) -> Result<()> {
+    // Overlapping patterns can match the same file. Schedule each file only once to avoid
+    // sharing violations on Windows.
+    let mut scheduled_paths = HashSet::new();
+    let mut handles = Vec::new();
+    // smoelius: Split off `opts.patterns` so that its contents are not cloned before each call to
+    // `scope.spawn`.
+    for pattern in opts.patterns.split_off(0) {
+        let mut found = false;
+        let match_options = MatchOptions {
+            require_literal_leading_dot: true,
+            ..MatchOptions::new()
+        };
+        for result in glob_with(&pattern, match_options)? {
+            let Some(path) = result
+                .or_else(|error| {
+                    let path_buf = error.path().to_path_buf();
+                    Err(GlobError::into(error))
+                        .treat_deleted_path_error_as_not_found_on_windows(&path_buf)
+                })
+                .ignore_not_found(|| format!("failed while reading `{pattern}`"))?
+            else {
+                continue;
+            };
+            if scheduled_paths.contains(&path) {
+                found = true;
+                continue;
+            }
+            let Some(backup) = Backup::new(&path)
+                .treat_einval_as_not_found_on_macos(&path)
+                .treat_deleted_path_error_as_not_found_on_windows(&path)
+                .ignore_not_found(|| format!("failed while backing up `{}`", path.display()))?
+            else {
+                continue;
+            };
+            scheduled_paths.insert(path.clone());
+            backups.push(backup);
+            let opts = opts.clone();
+            handles.push(scope.spawn(move || format_file(scope, opts, path)));
+            found = true;
+        }
+        ensure!(found, "found no files matching pattern: {pattern}");
+    }
+
+    for handle in handles {
+        join_anyhow(handle)?;
+    }
+    Ok(())
+}
+
+fn format_file<'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    opts: Options,
+    path: impl AsRef<Path>,
+) -> Result<()> {
     let check = opts.check;
     #[allow(clippy::disallowed_methods)]
     let Some(contents) = read_to_string(&path)
@@ -276,7 +290,7 @@ fn format_file(opts: Options, path: impl AsRef<Path>) -> Result<()> {
         .collect::<Vec<_>>();
 
     let (sender, receiver) = sync_channel::<Prettier>(*N_THREADS);
-    let handle = spawn(move || prettier_spawner(&opts, &characteristics, &sender));
+    let handle = scope.spawn(move || prettier_spawner(scope, &opts, &characteristics, &sender));
 
     let mut rewriter = Rewriter::new(&contents);
 
@@ -505,9 +519,22 @@ fn last_valid_line_column(start: usize, preprocessed_lines: &[PreprocessedLine])
     }
 }
 
-struct Prettier {
-    child: Child,
-    decrement_used_parallelism: DecrementUsedParallelism,
+struct Prettier<'scope, 'env> {
+    scope: &'scope Scope<'scope, 'env>,
+    child: Option<(Child, DecrementUsedParallelism)>,
+}
+
+impl Drop for Prettier<'_, '_> {
+    fn drop(&mut self) {
+        if let Some((child, slot)) = self.child.take() {
+            // A discarded npx process may still be installing Prettier. Close stdin and drain both
+            // output pipes so it can release its cache lock before we free the slot.
+            self.scope.spawn(move || {
+                let _ = child.wait_with_output_wc();
+                drop(slot);
+            });
+        }
+    }
 }
 
 /// Spawns a `prettier` instance for each element of `characteristics`, and sends the instance over
@@ -516,10 +543,11 @@ struct Prettier {
 /// Note that `characteristics` influences the arguments passed to `prettier`. So the `prettier`
 /// instances must be consumed in the same order in which they were spawned.
 #[allow(clippy::unnecessary_wraps)]
-fn prettier_spawner(
+fn prettier_spawner<'scope, 'env>(
+    scope: &'scope Scope<'scope, 'env>,
     opts: &Options,
     characteristics: &[Characteristics],
-    sender: &SyncSender<Prettier>,
+    sender: &SyncSender<Prettier<'scope, 'env>>,
 ) -> Result<()> {
     for &characteristics in characteristics {
         let mut used_parallelism = lock_used_parallelism_for_incrementing();
@@ -544,13 +572,13 @@ fn prettier_spawner(
         // error message returned elsewhere can be displayed to the user.
         *used_parallelism += 1;
         let prettier = Prettier {
-            child,
-            decrement_used_parallelism: DecrementUsedParallelism,
+            scope,
+            child: Some((child, DecrementUsedParallelism)),
         };
         drop(used_parallelism);
         sender
             .try_send(prettier)
-            .with_context(|| "failed to send `prettier`")?;
+            .map_err(|error| anyhow!("failed to send `prettier`: {error}"))?;
     }
     Ok(())
 }
@@ -561,24 +589,26 @@ fn format_chunk(receiver: &Receiver<Prettier>, chunk: &Chunk) -> Result<String> 
     Ok(postprocess_docs(chunk.characteristics, &docs))
 }
 
-impl Prettier {
+impl Prettier<'_, '_> {
     fn format(mut self, docs: &str) -> Result<String> {
         self.take_stdin()?.write_all_wc(docs.as_bytes())?;
 
-        let output = self.child.wait_with_output_wc()?;
+        let (child, slot) = self.child.take().unwrap();
+        let output = child.wait_with_output_wc()?;
         ensure!(
             output.status.success(),
             "`prettier` exited {}",
             exit_status_adverbial(output.status)
         );
 
-        drop(self.decrement_used_parallelism);
+        drop(slot);
 
         Ok(String::from_utf8(output.stdout)?)
     }
 
     fn take_stdin(&mut self) -> Result<ChildStdin> {
-        self.child
+        let (child, _) = self.child.as_mut().unwrap();
+        child
             .stdin
             .take()
             .ok_or_else(|| anyhow!("child has no stdin"))
@@ -667,7 +697,7 @@ fn postprocess_docs(characteristics: Characteristics, docs: &str) -> String {
         .collect()
 }
 
-fn join_anyhow<T>(handle: JoinHandle<Result<T>>) -> Result<T> {
+fn join_anyhow<T>(handle: ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
     handle
         .join()
         .map_err(|error| anyhow!("{error:?}"))
@@ -701,10 +731,11 @@ mod tests {
         assert_eq!(*USED_PARALLELISM.lock().unwrap(), 0);
 
         let chunk = chunk("///  Needs formatting\n").remove(0);
-        let receiver = spawn_prettier_instance(&chunk);
-
-        assert!(format_chunk(&receiver, &chunk).is_err());
-        assert_eq!(*USED_PARALLELISM.lock().unwrap(), 0);
+        scope(|scope| {
+            let receiver = spawn_prettier_instance(scope, &chunk);
+            assert!(format_chunk(&receiver, &chunk).is_err());
+            assert_eq!(*USED_PARALLELISM.lock().unwrap(), 0);
+        });
     }
 
     #[test]
@@ -713,22 +744,25 @@ mod tests {
         assert_eq!(*USED_PARALLELISM.lock().unwrap(), 0);
 
         let chunk = chunk("///  Needs formatting\n").remove(0);
-        let receiver = spawn_prettier_instance(&chunk);
-
-        // Dropping a queued child must decrement `USED_PARALLELISM`.
-        drop(receiver);
+        scope(|scope| {
+            let receiver = spawn_prettier_instance(scope, &chunk);
+            drop(receiver);
+        });
         assert_eq!(*USED_PARALLELISM.lock().unwrap(), 0);
     }
 
     /// Spawns a `prettier` instance to check `chunk` and returns a [`Receiver`] from which it can
     /// be retrieved.
-    fn spawn_prettier_instance(chunk: &Chunk) -> Receiver<Prettier> {
+    fn spawn_prettier_instance<'scope, 'env>(
+        scope: &'scope Scope<'scope, 'env>,
+        chunk: &Chunk,
+    ) -> Receiver<Prettier<'scope, 'env>> {
         let opts = Options {
             args: vec![String::from("--check")],
             ..Options::default()
         };
         let (sender, receiver) = sync_channel(1);
-        prettier_spawner(&opts, &[chunk.characteristics], &sender).unwrap();
+        prettier_spawner(scope, &opts, &[chunk.characteristics], &sender).unwrap();
         assert_eq!(*USED_PARALLELISM.lock().unwrap(), 1);
         receiver
     }
@@ -737,7 +771,7 @@ mod tests {
     #[test]
     fn try_exists_with_retries_retries_delete_pending_file() {
         use elaborate::std::fs::{OpenOptionsContext, write_wc};
-        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt, thread::spawn};
 
         const DELETE: u32 = 0x0001_0000;
         const FILE_SHARE_READ: u32 = 0x0000_0001;
