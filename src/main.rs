@@ -745,8 +745,15 @@ mod tests {
 
         let chunk = chunk("///  Needs formatting\n").remove(0);
         scope(|scope| {
-            let receiver = spawn_prettier_instance(scope, &chunk);
+            let mut prettier = spawn_prettier_instance(scope, &chunk).recv().unwrap();
+            // Keep stdin open so Prettier cannot finish before we check the counter.
+            let stdin = prettier.take_stdin().unwrap();
+            let (sender, receiver) = sync_channel(1);
+            sender.send(prettier).unwrap();
+            drop(sender);
             drop(receiver);
+            assert_eq!(*USED_PARALLELISM.lock().unwrap(), 1);
+            drop(stdin);
         });
         assert_eq!(*USED_PARALLELISM.lock().unwrap(), 0);
     }
