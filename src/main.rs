@@ -24,7 +24,7 @@ use std::{
     io,
     ops::Range,
     path::Path,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         Condvar, LazyLock, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -556,30 +556,33 @@ fn prettier_spawner(
 }
 
 fn format_chunk(receiver: &Receiver<Prettier>, chunk: &Chunk) -> Result<String> {
-    let Prettier {
-        mut child,
-        decrement_used_parallelism,
-    } = receiver.recv()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("child has no stdin"))?;
-
-    stdin.write_all_wc(chunk.docs.as_bytes())?;
-    drop(stdin);
-
-    let output = child.wait_with_output_wc()?;
-    ensure!(
-        output.status.success(),
-        "`prettier` exited {}",
-        exit_status_adverbial(output.status)
-    );
-
-    drop(decrement_used_parallelism);
-
-    let docs = String::from_utf8(output.stdout)?;
+    let docs = receiver.recv()?.format(&chunk.docs)?;
 
     Ok(postprocess_docs(chunk.characteristics, &docs))
+}
+
+impl Prettier {
+    fn format(mut self, docs: &str) -> Result<String> {
+        self.take_stdin()?.write_all_wc(docs.as_bytes())?;
+
+        let output = self.child.wait_with_output_wc()?;
+        ensure!(
+            output.status.success(),
+            "`prettier` exited {}",
+            exit_status_adverbial(output.status)
+        );
+
+        drop(self.decrement_used_parallelism);
+
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    fn take_stdin(&mut self) -> Result<ChildStdin> {
+        self.child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("child has no stdin"))
+    }
 }
 
 static USED_PARALLELISM: Mutex<usize> = Mutex::new(0);
