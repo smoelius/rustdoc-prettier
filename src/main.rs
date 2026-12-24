@@ -515,7 +515,6 @@ struct Prettier {
 ///
 /// Note that `characteristics` influences the arguments passed to `prettier`. So the `prettier`
 /// instances must be consumed in the same order in which they were spawned.
-#[allow(clippy::unnecessary_wraps)]
 fn prettier_spawner(
     opts: &Options,
     characteristics: &[Characteristics],
