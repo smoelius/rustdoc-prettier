@@ -695,26 +695,26 @@ mod tests {
     #[test]
     fn used_parallelism_is_decremented_when_format_chunk_fails() {
         let _guard = USED_PARALLELISM_TEST_MUTEX.lock().unwrap();
-        assert_eq!(*USED_PARALLELISM.lock().unwrap(), 0);
+        assert_eq!(0, *USED_PARALLELISM.lock().unwrap());
 
         let chunk = chunk("///  Needs formatting\n").remove(0);
         let receiver = spawn_prettier_instance(&chunk);
 
         assert!(format_chunk(&receiver, &chunk).is_err());
-        assert_eq!(*USED_PARALLELISM.lock().unwrap(), 0);
+        assert_eq!(0, *USED_PARALLELISM.lock().unwrap());
     }
 
     #[test]
     fn used_parallelism_is_decremented_when_queued_prettier_is_dropped() {
         let _guard = USED_PARALLELISM_TEST_MUTEX.lock().unwrap();
-        assert_eq!(*USED_PARALLELISM.lock().unwrap(), 0);
+        assert_eq!(0, *USED_PARALLELISM.lock().unwrap());
 
         let chunk = chunk("///  Needs formatting\n").remove(0);
         let receiver = spawn_prettier_instance(&chunk);
 
         // Dropping a queued child must decrement `USED_PARALLELISM`.
         drop(receiver);
-        assert_eq!(*USED_PARALLELISM.lock().unwrap(), 0);
+        assert_eq!(0, *USED_PARALLELISM.lock().unwrap());
     }
 
     /// Spawns a `prettier` instance to check `chunk` and returns a [`Receiver`] from which it can
@@ -726,7 +726,7 @@ mod tests {
         };
         let (sender, receiver) = sync_channel(1);
         prettier_spawner(&opts, &[chunk.characteristics], &sender).unwrap();
-        assert_eq!(*USED_PARALLELISM.lock().unwrap(), 1);
+        assert_eq!(1, *USED_PARALLELISM.lock().unwrap());
         receiver
     }
 
