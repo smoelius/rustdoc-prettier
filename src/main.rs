@@ -26,7 +26,7 @@ use std::{
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Condvar, LazyLock, Mutex, MutexGuard,
+        Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
@@ -521,7 +521,7 @@ fn prettier_spawner(
     sender: &SyncSender<Prettier>,
 ) -> Result<()> {
     for &characteristics in characteristics {
-        let mut used_parallelism = lock_used_parallelism_for_incrementing();
+        let slot = reserve_slot();
         let mut command = prettier_command()?;
         command.arg("--parser=markdown");
         if let Some(max_width) = opts.max_width {
@@ -536,17 +536,15 @@ fn prettier_spawner(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = command.spawn_wc().expect("failed to spawn `prettier`");
+        let child = command.spawn_wc().context("failed to spawn `prettier`")?;
         // smoelius: The `sender` channel is created with a capacity of `N_THREADS`, and no more
         // than `N_THREADS` children exist at any time. For these reasons, the next `try_send`
         // should fail only if prettier exits. In that case, we should unwind gracefully so that an
         // error message returned elsewhere can be displayed to the user.
-        *used_parallelism += 1;
         let prettier = Prettier {
             child,
-            decrement_used_parallelism: DecrementUsedParallelism,
+            decrement_used_parallelism: slot,
         };
-        drop(used_parallelism);
         sender
             .try_send(prettier)
             .with_context(|| "failed to send `prettier`")?;
@@ -584,13 +582,13 @@ fn format_chunk(receiver: &Receiver<Prettier>, chunk: &Chunk) -> Result<String> 
 static USED_PARALLELISM: Mutex<usize> = Mutex::new(0);
 static USED_PARALLELISM_CONDVAR: Condvar = Condvar::new();
 
-fn lock_used_parallelism_for_incrementing() -> MutexGuard<'static, usize> {
-    let used_parallelism = USED_PARALLELISM.lock().unwrap();
-    USED_PARALLELISM_CONDVAR
-        .wait_while(used_parallelism, |used_parallelism| {
-            *used_parallelism >= *N_THREADS
-        })
-        .unwrap()
+fn reserve_slot() -> DecrementUsedParallelism {
+    let n_threads = *N_THREADS;
+    let mut used = USED_PARALLELISM_CONDVAR
+        .wait_while(USED_PARALLELISM.lock().unwrap(), |used| *used >= n_threads)
+        .unwrap();
+    *used += 1;
+    DecrementUsedParallelism
 }
 
 struct DecrementUsedParallelism;
@@ -686,10 +684,23 @@ mod tests {
         assert!(readme.contains(&help));
     }
 
-    // smoelius: `used_parallelism_is_decremented_when_format_chunk_fails` and
-    // `used_parallelism_is_decremented_when_queued_prettier_is_dropped` both use
-    // `USED_PARALLELISM`. Ensure the two tests do not interfere with each other.
+    // Serialize tests that share the global parallelism counter.
     static USED_PARALLELISM_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn failed_spawn_releases_reserved_slot() {
+        let _guard = USED_PARALLELISM_TEST_MUTEX.lock().unwrap();
+        // An embedded NUL makes the OS command invalid on every platform.
+        let opts = Options {
+            args: vec![String::from("\0")],
+            ..Options::default()
+        };
+        let chunk = chunk("/// Example\n").remove(0);
+        let (sender, _receiver) = sync_channel(1);
+        let error = prettier_spawner(&opts, &[chunk.characteristics], &sender).unwrap_err();
+        assert_eq!("failed to spawn `prettier`", error.to_string());
+        assert_eq!(0, *USED_PARALLELISM.lock().unwrap());
+    }
 
     #[test]
     fn used_parallelism_is_decremented_when_format_chunk_fails() {
