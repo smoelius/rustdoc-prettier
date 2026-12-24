@@ -40,7 +40,7 @@ fn readme_contains_usage() {
         .skip(2)
         .collect::<String>();
 
-    assert_ne!(usage, "");
+    assert_ne!("", usage);
     assert!(readme.contains(&usage));
 }
 
