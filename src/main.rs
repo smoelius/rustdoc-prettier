@@ -26,13 +26,16 @@ use std::{
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Condvar, LazyLock, Mutex,
+        LazyLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
     time::{Duration, Instant},
 };
+
+mod parallelism;
+use parallelism::{DecrementUsedParallelism, reserve_slot};
 
 mod resolve_project_file;
 use resolve_project_file::resolve_project_file;
@@ -584,32 +587,6 @@ fn format_chunk(receiver: &Receiver<Prettier>, chunk: &Chunk) -> Result<String> 
     Ok(postprocess_docs(chunk.characteristics, &docs))
 }
 
-static USED_PARALLELISM: Mutex<usize> = Mutex::new(0);
-static USED_PARALLELISM_CONDVAR: Condvar = Condvar::new();
-
-fn reserve_slot() -> DecrementUsedParallelism {
-    let n_threads = *N_THREADS;
-    let mut used = USED_PARALLELISM_CONDVAR
-        .wait_while(USED_PARALLELISM.lock().unwrap(), |used| *used >= n_threads)
-        .unwrap();
-    *used += 1;
-    DecrementUsedParallelism
-}
-
-struct DecrementUsedParallelism;
-
-impl Drop for DecrementUsedParallelism {
-    fn drop(&mut self) {
-        decrement_used_parallelism();
-    }
-}
-
-fn decrement_used_parallelism() {
-    let mut used_parallelism = USED_PARALLELISM.lock().unwrap();
-    *used_parallelism -= 1;
-    USED_PARALLELISM_CONDVAR.notify_one();
-}
-
 fn prettier_command() -> Result<Command> {
     if PRETTIER_VERSION.is_some() {
         Ok(Command::new(PRETTIER_PROGRAM))
@@ -680,6 +657,8 @@ fn enabled(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parallelism::USED_PARALLELISM;
+    use std::sync::Mutex;
 
     #[test]
     fn readme_contains_help() {
