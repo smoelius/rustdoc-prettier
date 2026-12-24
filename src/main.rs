@@ -129,53 +129,8 @@ fn main() -> Result<()> {
     // smoelius: Check that `prettier` or `npx` is installed.
     let _: Command = prettier_command()?;
 
-    // Overlapping patterns can match the same file. Schedule each file only once to avoid
-    // sharing violations on Windows.
-    let mut scheduled_paths = HashSet::new();
     let mut backups = Vec::new();
-    let mut handles = Vec::new();
-    // smoelius: Split off `opts.patterns` so that its contents are not cloned before each call to
-    // `thread::spawn`.
-    for pattern in opts.patterns.split_off(0) {
-        let mut found = false;
-        let match_options = MatchOptions {
-            require_literal_leading_dot: true,
-            ..MatchOptions::new()
-        };
-        for result in glob_with(&pattern, match_options)? {
-            let Some(path) = result
-                .or_else(|error| {
-                    let path_buf = error.path().to_path_buf();
-                    Err(GlobError::into(error))
-                        .treat_deleted_path_error_as_not_found_on_windows(&path_buf)
-                })
-                .ignore_not_found(|| format!("failed while reading `{pattern}`"))?
-            else {
-                continue;
-            };
-            if scheduled_paths.contains(&path) {
-                found = true;
-                continue;
-            }
-            let Some(backup) = Backup::new(&path)
-                .treat_einval_as_not_found_on_macos(&path)
-                .treat_deleted_path_error_as_not_found_on_windows(&path)
-                .ignore_not_found(|| format!("failed while backing up `{}`", path.display()))?
-            else {
-                continue;
-            };
-            scheduled_paths.insert(path.clone());
-            backups.push(backup);
-            let opts = opts.clone();
-            handles.push(thread::spawn(|| format_file(opts, path)));
-            found = true;
-        }
-        ensure!(found, "found no files matching pattern: {pattern}");
-    }
-
-    for handle in handles {
-        join_anyhow(handle)?;
-    }
+    format_files(opts, &mut backups)?;
     for mut backup in backups {
         let _: Option<()> = backup
             .disable()
@@ -257,6 +212,56 @@ fn rustfmt_max_width() -> Result<Option<usize>> {
         return Ok(Some(comment_width));
     }
     Ok(None)
+}
+
+fn format_files(mut opts: Options, backups: &mut Vec<Backup>) -> Result<()> {
+    // Overlapping patterns can match the same file. Schedule each file only once to avoid
+    // sharing violations on Windows.
+    let mut scheduled_paths = HashSet::new();
+    let mut handles = Vec::new();
+    // smoelius: Split off `opts.patterns` so that its contents are not cloned before each call to
+    // `thread::spawn`.
+    for pattern in opts.patterns.split_off(0) {
+        let mut found = false;
+        let match_options = MatchOptions {
+            require_literal_leading_dot: true,
+            ..MatchOptions::new()
+        };
+        for result in glob_with(&pattern, match_options)? {
+            let Some(path) = result
+                .or_else(|error| {
+                    let path_buf = error.path().to_path_buf();
+                    Err(GlobError::into(error))
+                        .treat_deleted_path_error_as_not_found_on_windows(&path_buf)
+                })
+                .ignore_not_found(|| format!("failed while reading `{pattern}`"))?
+            else {
+                continue;
+            };
+            if scheduled_paths.contains(&path) {
+                found = true;
+                continue;
+            }
+            let Some(backup) = Backup::new(&path)
+                .treat_einval_as_not_found_on_macos(&path)
+                .treat_deleted_path_error_as_not_found_on_windows(&path)
+                .ignore_not_found(|| format!("failed while backing up `{}`", path.display()))?
+            else {
+                continue;
+            };
+            scheduled_paths.insert(path.clone());
+            backups.push(backup);
+            let opts = opts.clone();
+            handles.push(thread::spawn(|| format_file(opts, path)));
+            found = true;
+        }
+        ensure!(found, "found no files matching pattern: {pattern}");
+    }
+
+    for handle in handles {
+        join_anyhow(handle)?;
+    }
+    Ok(())
 }
 
 fn format_file(opts: Options, path: impl AsRef<Path>) -> Result<()> {
