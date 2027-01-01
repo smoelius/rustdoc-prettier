@@ -507,7 +507,7 @@ fn last_valid_line_column(start: usize, preprocessed_lines: &[PreprocessedLine])
 
 struct Prettier {
     child: Child,
-    decrement_used_parallelism: DecrementUsedParallelism,
+    slot: Slot,
 }
 
 /// Spawns a `prettier` instance for each element of `characteristics`, and sends the instance over
@@ -541,10 +541,7 @@ fn prettier_spawner(
         // than `N_THREADS` children exist at any time. For these reasons, the next `try_send`
         // should fail only if prettier exits. In that case, we should unwind gracefully so that an
         // error message returned elsewhere can be displayed to the user.
-        let prettier = Prettier {
-            child,
-            decrement_used_parallelism: slot,
-        };
+        let prettier = Prettier { child, slot };
         sender
             .try_send(prettier)
             .with_context(|| "failed to send `prettier`")?;
@@ -553,10 +550,7 @@ fn prettier_spawner(
 }
 
 fn format_chunk(receiver: &Receiver<Prettier>, chunk: &Chunk) -> Result<String> {
-    let Prettier {
-        mut child,
-        decrement_used_parallelism,
-    } = receiver.recv()?;
+    let Prettier { mut child, slot } = receiver.recv()?;
     let mut stdin = child
         .stdin
         .take()
@@ -572,37 +566,37 @@ fn format_chunk(receiver: &Receiver<Prettier>, chunk: &Chunk) -> Result<String> 
         exit_status_adverbial(output.status)
     );
 
-    drop(decrement_used_parallelism);
+    drop(slot);
 
     let docs = String::from_utf8(output.stdout)?;
 
     Ok(postprocess_docs(chunk.characteristics, &docs))
 }
 
-static USED_PARALLELISM: Mutex<usize> = Mutex::new(0);
-static USED_PARALLELISM_CONDVAR: Condvar = Condvar::new();
+static USED_SLOTS: Mutex<usize> = Mutex::new(0);
+static SLOT_AVAILABLE: Condvar = Condvar::new();
 
-fn reserve_slot() -> DecrementUsedParallelism {
+fn reserve_slot() -> Slot {
     let n_threads = *N_THREADS;
-    let mut used = USED_PARALLELISM_CONDVAR
-        .wait_while(USED_PARALLELISM.lock().unwrap(), |used| *used >= n_threads)
+    let mut used = SLOT_AVAILABLE
+        .wait_while(USED_SLOTS.lock().unwrap(), |used| *used >= n_threads)
         .unwrap();
     *used += 1;
-    DecrementUsedParallelism
+    Slot
 }
 
-struct DecrementUsedParallelism;
+struct Slot;
 
-impl Drop for DecrementUsedParallelism {
+impl Drop for Slot {
     fn drop(&mut self) {
-        decrement_used_parallelism();
+        release_slot();
     }
 }
 
-fn decrement_used_parallelism() {
-    let mut used_parallelism = USED_PARALLELISM.lock().unwrap();
-    *used_parallelism -= 1;
-    USED_PARALLELISM_CONDVAR.notify_one();
+fn release_slot() {
+    let mut used = USED_SLOTS.lock().unwrap();
+    *used -= 1;
+    SLOT_AVAILABLE.notify_one();
 }
 
 fn prettier_command() -> Result<Command> {
@@ -684,12 +678,12 @@ mod tests {
         assert!(readme.contains(&help));
     }
 
-    // Serialize tests that share the global parallelism counter.
-    static USED_PARALLELISM_TEST_MUTEX: Mutex<()> = Mutex::new(());
+    // Serialize tests that share the global slot counter.
+    static SLOT_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
     #[test]
     fn failed_spawn_releases_reserved_slot() {
-        let _guard = USED_PARALLELISM_TEST_MUTEX.lock().unwrap();
+        let _guard = SLOT_TEST_MUTEX.lock().unwrap();
         // An embedded NUL makes the OS command invalid on every platform.
         let opts = Options {
             args: vec![String::from("\0")],
@@ -699,32 +693,32 @@ mod tests {
         let (sender, _receiver) = sync_channel(1);
         let error = prettier_spawner(&opts, &[chunk.characteristics], &sender).unwrap_err();
         assert_eq!("failed to spawn `prettier`", error.to_string());
-        assert_eq!(0, *USED_PARALLELISM.lock().unwrap());
+        assert_eq!(0, *USED_SLOTS.lock().unwrap());
     }
 
     #[test]
-    fn used_parallelism_is_decremented_when_format_chunk_fails() {
-        let _guard = USED_PARALLELISM_TEST_MUTEX.lock().unwrap();
-        assert_eq!(0, *USED_PARALLELISM.lock().unwrap());
+    fn slot_is_released_when_format_chunk_fails() {
+        let _guard = SLOT_TEST_MUTEX.lock().unwrap();
+        assert_eq!(0, *USED_SLOTS.lock().unwrap());
 
         let chunk = chunk("///  Needs formatting\n").remove(0);
         let receiver = spawn_prettier_instance(&chunk);
 
         assert!(format_chunk(&receiver, &chunk).is_err());
-        assert_eq!(0, *USED_PARALLELISM.lock().unwrap());
+        assert_eq!(0, *USED_SLOTS.lock().unwrap());
     }
 
     #[test]
-    fn used_parallelism_is_decremented_when_queued_prettier_is_dropped() {
-        let _guard = USED_PARALLELISM_TEST_MUTEX.lock().unwrap();
-        assert_eq!(0, *USED_PARALLELISM.lock().unwrap());
+    fn slot_is_released_when_queued_prettier_is_dropped() {
+        let _guard = SLOT_TEST_MUTEX.lock().unwrap();
+        assert_eq!(0, *USED_SLOTS.lock().unwrap());
 
         let chunk = chunk("///  Needs formatting\n").remove(0);
         let receiver = spawn_prettier_instance(&chunk);
 
-        // Dropping a queued child must decrement `USED_PARALLELISM`.
+        // Dropping a queued child must release its slot.
         drop(receiver);
-        assert_eq!(0, *USED_PARALLELISM.lock().unwrap());
+        assert_eq!(0, *USED_SLOTS.lock().unwrap());
     }
 
     /// Spawns a `prettier` instance to check `chunk` and returns a [`Receiver`] from which it can
@@ -736,7 +730,7 @@ mod tests {
         };
         let (sender, receiver) = sync_channel(1);
         prettier_spawner(&opts, &[chunk.characteristics], &sender).unwrap();
-        assert_eq!(1, *USED_PARALLELISM.lock().unwrap());
+        assert_eq!(1, *USED_SLOTS.lock().unwrap());
         receiver
     }
 
