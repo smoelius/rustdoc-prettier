@@ -26,13 +26,16 @@ use std::{
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Condvar, LazyLock, Mutex,
+        LazyLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread::{JoinHandle, sleep, spawn},
     time::{Duration, Instant},
 };
+
+mod parallelism;
+use parallelism::{Slot, reserve_slot};
 
 mod resolve_project_file;
 use resolve_project_file::resolve_project_file;
@@ -578,32 +581,6 @@ fn format_chunk(receiver: &Receiver<Prettier>, chunk: &Chunk) -> Result<String> 
     Ok(postprocess_docs(chunk.characteristics, &docs))
 }
 
-static USED_SLOTS: Mutex<usize> = Mutex::new(0);
-static SLOT_AVAILABLE: Condvar = Condvar::new();
-
-fn reserve_slot() -> Slot {
-    let n_threads = *N_THREADS;
-    let mut used = SLOT_AVAILABLE
-        .wait_while(USED_SLOTS.lock().unwrap(), |used| *used >= n_threads)
-        .unwrap();
-    *used += 1;
-    Slot
-}
-
-struct Slot;
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        release_slot();
-    }
-}
-
-fn release_slot() {
-    let mut used = USED_SLOTS.lock().unwrap();
-    *used -= 1;
-    SLOT_AVAILABLE.notify_one();
-}
-
 fn prettier_command() -> Result<Command> {
     if PRETTIER_VERSION.is_some() {
         Ok(Command::new(PRETTIER_PROGRAM))
@@ -674,6 +651,8 @@ fn enabled(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parallelism::USED_SLOTS;
+    use std::sync::Mutex;
 
     #[test]
     fn readme_contains_help() {
